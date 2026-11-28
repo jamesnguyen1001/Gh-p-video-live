@@ -1,0 +1,42 @@
+====================================================================
+  HƯỚNG DẪN CÀI ĐẶT & SỬ DỤNG — YOUTUBE CHANNEL SHORTS COMPILER
+====================================================================
+
+1. CHẠY LẦN ĐẦU TIÊN (TỰ ĐỘNG CÀI ĐỦ MỌI THỨ, KHÔNG CẦN ADMIN)
+   - Giải nén toàn bộ thư mục này ra bất kỳ đâu (VD: Desktop hoặc ổ D).
+   - Nhấp đúp file:  Mo_Tool.vbs   (hoặc run.bat).
+   - Lần đầu mở, cửa sổ cài đặt tự động sẽ hiện ra và tự tải đủ 4 phần:
+       [1/4] Python 3.12 (nếu máy chưa có)
+       [2/4] Môi trường ảo .venv + thư viện yt-dlp mới nhất
+       [3/4] FFmpeg & FFprobe bản Portable (vào thư mục bin\)
+       [4/4] Deno bản Portable (vào thư mục bin\ — giúp tải YouTube ổn định)
+   - Chờ khoảng 1-2 phút cho cài xong -> Tool tự tạo shortcut Mo_Tool.lnk
+     và tự động mở giao diện!
+
+2. CÁC LẦN MỞ SAU (ẨN HOÀN TOÀN CỬA SỔ CMD)
+   - Nhấp đúp  Mo_Tool.lnk  hoặc  Mo_Tool.vbs  để mở thẳng giao diện
+     (không hiện cửa sổ CMD đen).
+   - Có thể copy  Mo_Tool.lnk  ra ngoài Desktop cho tiện bấm.
+
+3. CẬP NHẬT BẢN MỚI 1 CHẠM (TỰ ĐỘNG QUA GITHUB, KHÔNG CẦN CÀI GIT)
+   - Mỗi khi có bản mới, tool sẽ tự báo góc trên cùng ("🆕 Cập nhật v...").
+   - Bấm nút  "🔄 Cập nhật Tool"  -> Tool tự tải bản mới về, GIỮ NGUYÊN
+     toàn bộ cài đặt, danh sách kênh, tài khoản YouTube và lịch sử của bạn,
+     rồi khởi động lại là xong!
+
+4. ĐĂNG NHẬP TÀI KHOẢN YOUTUBE (TRÁNH LỖI CHẶN BOT / COOKIES HẾT HẠN)
+   - Mở tool -> bấm nút  "🔑 Đăng nhập YouTube".
+   - Tool sẽ mở 1 cửa sổ Chrome/Edge sạch riêng biệt -> bấm Sign in và
+     đăng nhập bằng 1 tài khoản Google/YouTube phụ -> đăng nhập xong thì
+     ĐÓNG cửa sổ trình duyệt đó lại.
+   - Tool tự động đồng bộ phiên và tự làm mới ngầm cho các lần chạy sau.
+
+5. TỰ TƯƠNG THÍCH PHẦN CỨNG MÁY
+   - Nếu máy có card NVIDIA (NVENC), tool tự bật tăng tốc GPU.
+   - Nếu máy không có card NVIDIA (laptop văn phòng / AMD / Intel), tool
+     tự chuyển sang CPU và tự chọn số luồng phù hợp theo cấu hình máy.
+   - Video xuất ra mặc định nằm trong thư mục  output\  (có thể đổi tự do).
+
+6. KHI YOUTUBE ĐỔI THUẬT TOÁN (NẾU GẶP LỖI TẢI SAU NÀY)
+   - Chạy file  Cap_Nhat_YtDlp.bat  để cập nhật yt-dlp lên bản mới nhất.
+====================================================================

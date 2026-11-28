@@ -1,0 +1,29 @@
+# Moi truong & thu muc tao luc chay
+.venv/
+bin/
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+*.log
+
+# Du lieu & file ca nhan (TUYET DOI KHONG DAY LEN GITHUB PUBLIC)
+yt_account_profile/
+yt_account_cookies.txt
+settings.json
+channels.txt
+channel_configs.json
+used_videos.json
+exhausted_channels.json
+startup_error.log
+
+# Media, cache & goi dong goi cuc bo
+downloads/
+output/
+temp_build/
+release/
+Mo_Tool.lnk
+
+# Tai lieu noi bo / test cuc bo
+docs/
+tests/
