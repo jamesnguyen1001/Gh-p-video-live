@@ -16,6 +16,134 @@ from urllib.parse import quote_plus
 import yt_dlp
 import yt_auth
 
+
+_VIEWS_NUMBER_RE = re.compile(
+    r"(?P<num>\d+(?:[.,]\d+)*)\s*"
+    r"(?P<unit>billion|million|thousand|tr|nghìn|ngàn|tỷ|tỉ|k|m|b|n|t)?\s*"
+    r"(?:views?|lượt\s*xem)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_views_text(raw: Any) -> Optional[int]:
+    """Chuyển chuỗi lượt xem YouTube (Anh & Việt: '73K views', '2.9M views', '73 thousand views', '2,9 Tr lượt xem'...) thành int."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    low = s.lower()
+    if "no views" in low or "không có lượt xem" in low:
+        return 0
+
+    m = _VIEWS_NUMBER_RE.search(s)
+    if not m:
+        return None
+    num_str = m.group("num")
+    unit = (m.group("unit") or "").strip().lower()
+
+    mult_map = {
+        "": 1,
+        "k": 1_000,
+        "n": 1_000,
+        "thousand": 1_000,
+        "nghìn": 1_000,
+        "ngàn": 1_000,
+        "m": 1_000_000,
+        "tr": 1_000_000,
+        "million": 1_000_000,
+        "b": 1_000_000_000,
+        "t": 1_000_000_000,
+        "tỷ": 1_000_000_000,
+        "tỉ": 1_000_000_000,
+        "billion": 1_000_000_000,
+    }
+    mult = mult_map.get(unit, 1)
+
+    if unit:
+        # Dạng rút gọn có đơn vị (VD: "2,9 Tr" hoặc "2.9M") -> dấu phẩy là thập phân
+        cleaned = num_str.replace(",", ".")
+        try:
+            return int(round(float(cleaned) * mult))
+        except ValueError:
+            return None
+
+    # Không có đơn vị -> bỏ dấu phân cách hàng nghìn (VD: "1,234,567" hoặc "1.234.567")
+    digits = re.sub(r"[.,]", "", num_str)
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
+def extract_shorts_lockup_view_count(renderer: Dict[str, Any]) -> Optional[int]:
+    """Trích xuất lượt xem từ shortsLockupViewModel (hỗ trợ cả schema cũ secondaryText lẫn schema mới secondRow.metadataParts và accessibilityText)."""
+    if not isinstance(renderer, dict):
+        return None
+    ov = renderer.get("overlayMetadata")
+    if isinstance(ov, dict):
+        # 1. Schema cũ: overlayMetadata.secondaryText.content
+        sec = ov.get("secondaryText")
+        if isinstance(sec, dict):
+            vc = parse_views_text(sec.get("content"))
+            if vc is not None:
+                return vc
+        # 2. Schema mới YouTube (12/2026): overlayMetadata.secondRow.metadataParts[].text.content
+        second_row = ov.get("secondRow")
+        if isinstance(second_row, dict):
+            parts = second_row.get("metadataParts") or []
+            if isinstance(parts, list):
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    txt_obj = part.get("text")
+                    txt_val = txt_obj.get("content") if isinstance(txt_obj, dict) else txt_obj
+                    vc = parse_views_text(txt_val)
+                    if vc is not None:
+                        return vc
+    # 3. Fallback: accessibilityText ("..., 73 thousand views - play Short")
+    a11y = renderer.get("accessibilityText")
+    if a11y:
+        vc = parse_views_text(a11y)
+        if vc is not None:
+            return vc
+    return None
+
+
+def _install_ytdlp_shorts_viewcount_patch() -> bool:
+    """Vá runtime cho yt-dlp YoutubeTabIE._rich_entries để đọc được view_count trên schema YouTube Shorts mới (secondRow.metadataParts)."""
+    try:
+        from yt_dlp.extractor.youtube import _tab
+
+        orig = getattr(_tab.YoutubeTabIE, "_rich_entries", None)
+        if orig is None:
+            return False
+        if getattr(orig, "_shorts_vc_patched", False):
+            return True
+
+        def _patched_rich_entries(self, rich_grid_renderer):
+            slvm = None
+            if isinstance(rich_grid_renderer, dict):
+                content = rich_grid_renderer.get("content")
+                if isinstance(content, dict) and isinstance(content.get("shortsLockupViewModel"), dict):
+                    slvm = content["shortsLockupViewModel"]
+
+            for entry in orig(self, rich_grid_renderer):
+                if isinstance(entry, dict) and entry.get("view_count") is None and slvm is not None:
+                    vc = extract_shorts_lockup_view_count(slvm)
+                    if vc is not None:
+                        entry["view_count"] = vc
+                yield entry
+
+        _patched_rich_entries._shorts_vc_patched = True  # type: ignore[attr-defined]
+        _tab.YoutubeTabIE._rich_entries = _patched_rich_entries
+        return True
+    except Exception:
+        return False
+
+
+_install_ytdlp_shorts_viewcount_patch()
+
 # Tự động thêm thư mục bin/ cục bộ và ~/.deno/bin (nếu có) vào PATH để dùng FFmpeg/FFprobe/Deno portable
 _LOCAL_BIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
 _USER_DENO_BIN = os.path.join(os.path.expanduser("~"), ".deno", "bin")
@@ -656,6 +784,7 @@ def scan_channels_shorts(
         local_matched: List[ShortVideo] = []
         local_dur = 0
         skipped_used = 0
+        missing_views_cnt = 0
         interrupted = False
 
         for entry in entries:
@@ -672,6 +801,8 @@ def scan_channels_shorts(
                 continue
 
             view_count = entry.get("view_count")
+            if view_count is None:
+                missing_views_cnt += 1
             try:
                 views = int(view_count) if view_count is not None else 0
             except (ValueError, TypeError):
@@ -713,6 +844,7 @@ def scan_channels_shorts(
 
         matched = len(local_matched)
         extra = f" (bỏ qua {skipped_used} video đã dùng/trùng)" if skipped_used else ""
+        all_views_missing = bool(len(entries) > 0 and missing_views_cnt >= len(entries))
 
         with state_lock:
             results.extend(local_matched)
@@ -722,9 +854,12 @@ def scan_channels_shorts(
             _prog(pct, f"Đã quét {completed_cnt}/{len(urls)} kênh ({len(results)} Shorts đạt chuẩn)...")
             if not interrupted:
                 if matched == 0:
-                    summary_exhausted.append((ch_name, ch_url, f"0 video mới >= {ch_min_views:,} views"))
-                    if work_dir and skip_exhausted:
-                        mark_channel_exhausted(work_dir, ch_url, ch_name, ch_min_views)
+                    if all_views_missing:
+                        summary_errors.append(f"{ch_url} (không đọc được lượt xem từ YouTube)")
+                    else:
+                        summary_exhausted.append((ch_name, ch_url, f"0 video mới >= {ch_min_views:,} views"))
+                        if work_dir and skip_exhausted:
+                            mark_channel_exhausted(work_dir, ch_url, ch_name, ch_min_views)
                 else:
                     summary_active.append((ch_name, ch_url, matched, local_dur))
                     if work_dir and skip_exhausted:
@@ -732,7 +867,12 @@ def scan_channels_shorts(
 
         if not interrupted:
             if matched == 0:
-                if work_dir and skip_exhausted:
+                if all_views_missing:
+                    _log(
+                        f"  -> ⚠ Kênh '{ch_name}': quét {len(entries)} Shorts nhưng YouTube không trả về lượt xem "
+                        f"(KHÔNG đánh dấu cạn nguồn — hãy chạy Cap_Nhat_YtDlp.bat hoặc thử lại)."
+                    )
+                elif work_dir and skip_exhausted:
                     _log(
                         f"  -> ⛔ Kênh '{ch_name}': quét {len(entries)} Shorts, 0 video mới >= {ch_min_views:,} views{extra}. "
                         f"ĐÃ HẾT NGUỒN (lần sau tự bỏ qua)."
