@@ -1645,6 +1645,7 @@ def _download_short_with_status(
         "noplaylist": True,
         "retries": 2,
         "fragment_retries": 2,
+        "remote_components": ["ejs:github"],
     }
     apply_cookie_opts(ydl_opts, download_cfg)
     delay_sec = max(0.0, float(download_cfg.delay_sec)) if download_cfg else 1.5
