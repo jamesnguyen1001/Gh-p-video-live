@@ -244,7 +244,7 @@ def apply_update_from_zip_bytes(work_dir: str, zip_bytes: bytes) -> Dict[str, An
         except Exception:
             pass
 
-    updated_files: List[str] = []
+    staged: List[Tuple[str, str, str, Optional[bytes]]] = []
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         for member in zf.infolist():
             if member.is_dir():
@@ -261,11 +261,53 @@ def apply_update_from_zip_bytes(work_dir: str, zip_bytes: bytes) -> Dict[str, An
             dest_path = os.path.join(work_dir, *canonical_rel.split("/"))
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
             data = zf.read(member)
+            orig_bytes: Optional[bytes] = None
+            if os.path.isfile(dest_path):
+                with open(dest_path, "rb") as orig_f:
+                    orig_bytes = orig_f.read()
             tmp_path = f"{dest_path}.upd.tmp"
             with open(tmp_path, "wb") as out_f:
                 out_f.write(data)
-            os.replace(tmp_path, dest_path)
+            staged.append((canonical_rel, tmp_path, dest_path, orig_bytes))
+
+    updated_files: List[str] = []
+    replaced: List[Tuple[str, Optional[bytes]]] = []
+    try:
+        for canonical_rel, tmp_path, dest_path, orig_bytes in staged:
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, dest_path)
+                    last_err = None
+                    break
+                except PermissionError as pe:
+                    last_err = pe
+                    if attempt < 2:
+                        time.sleep(0.25)
+            if last_err is not None:
+                raise last_err
+            replaced.append((dest_path, orig_bytes))
             updated_files.append(canonical_rel)
+    except Exception:
+        # Rollback toàn bộ file đã ghi đè trước đó để không bao giờ để app ở trạng thái cập nhật nửa vời
+        for dest_path, orig_bytes in reversed(replaced):
+            try:
+                if orig_bytes is None:
+                    if os.path.exists(dest_path):
+                        os.remove(dest_path)
+                else:
+                    with open(dest_path, "wb") as rf:
+                        rf.write(orig_bytes)
+            except Exception:
+                pass
+        raise
+    finally:
+        for _, tmp_path, _, _ in staged:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     new_req = ""
     if os.path.isfile(req_path):
@@ -325,7 +367,7 @@ def download_and_apply_update(
         if os.path.isfile(venv_py) and os.path.isfile(req_file):
             _log("📦 requirements.txt có thay đổi -> đang tự cập nhật thư viện trong .venv...")
             try:
-                subprocess.run(
+                pip_res = subprocess.run(
                     [venv_py, "-m", "pip", "install", "--upgrade", "-r", req_file],
                     cwd=work_dir,
                     capture_output=True,
@@ -333,6 +375,8 @@ def download_and_apply_update(
                     timeout=180,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
+                if pip_res.returncode != 0:
+                    _log(f"  [!] Cảnh báo cập nhật thư viện (mã {pip_res.returncode}): {(pip_res.stderr or '')[:200]}")
             except Exception as e:
                 _log(f"  [!] Cảnh báo cập nhật thư viện: {e}")
 
@@ -405,7 +449,8 @@ def publish_to_github(
 
     _run_git(work_dir, ["branch", "-M", br])
 
-    # BẢO VỆ 2 LỚP: chỉ git add đúng whitelist file mã nguồn sạch (không bao giờ git add -A)
+    # BẢO VỆ 2 LỚP: xả sạch mọi file đang stage sẵn (tránh lọt file cá nhân) rồi CHỈ git add whitelist sạch
+    _run_git(work_dir, ["reset"])
     existing_whitelist = [
         rel for rel in PUBLISH_WHITELIST_FILES if os.path.isfile(os.path.join(work_dir, *rel.split("/")))
     ]
@@ -431,7 +476,12 @@ def publish_to_github(
         combined = f"{out}\n{err}".lower()
         if any(tok in combined for tok in ("fetch first", "non-fast-forward", "rejected")):
             _log("  -> Repo GitHub đã có commit khởi tạo (VD: README), đang tự gộp (pull --rebase) rồi đẩy lại...")
-            _run_git(work_dir, ["pull", "--rebase", "--allow-unrelated-histories", "origin", br], timeout=60.0)
+            rc_rb, out_rb, err_rb = _run_git(
+                work_dir, ["pull", "--rebase", "--allow-unrelated-histories", "origin", br], timeout=60.0
+            )
+            if rc_rb != 0:
+                _run_git(work_dir, ["rebase", "--abort"])
+                return False, f"Xung đột khi đồng bộ nhánh GitHub (đã tự hủy rebase an toàn):\n{err_rb or out_rb}"
             rc, out, err = _run_git(work_dir, ["push", "-u", "origin", br], timeout=120.0)
         if rc != 0:
             return False, f"Lỗi đẩy lên GitHub:\n{err or out}"
@@ -440,7 +490,7 @@ def publish_to_github(
         build_ps1 = os.path.join(work_dir, "build_release.ps1")
         if os.path.isfile(build_ps1):
             try:
-                subprocess.run(
+                b_res = subprocess.run(
                     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", build_ps1],
                     cwd=work_dir,
                     capture_output=True,
@@ -448,9 +498,12 @@ def publish_to_github(
                     timeout=60,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
-                _log("📦 Đã tự cập nhật lại file release\\Tool_Video_Roblox_Portable.zip!")
-            except Exception:
-                pass
+                if b_res.returncode == 0:
+                    _log("📦 Đã tự cập nhật lại file release\\Tool_Video_Roblox_Portable.zip!")
+                else:
+                    _log(f"  [!] Cảnh báo đóng gói ZIP thất bại (mã {b_res.returncode}).")
+            except Exception as e:
+                _log(f"  [!] Cảnh báo đóng gói ZIP: {e}")
 
     msg = f"Đã đẩy thành công bản v{clean_ver} lên GitHub ({slug})! Bạn của bạn giờ chỉ cần bấm '🔄 Cập nhật Tool'."
     _log(f"✅ {msg}")

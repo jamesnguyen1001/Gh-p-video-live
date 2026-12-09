@@ -78,6 +78,8 @@ from core import (
     build_timed_compilation,
     cancel_active_ffmpeg_processes,
     check_ffmpeg,
+    cleanup_all_downloads_cache,
+    cleanup_downloaded_videos,
     clear_exhausted_channels,
     clear_used_video_history,
     delete_channel_config,
@@ -297,6 +299,22 @@ class ShortsCompilerApp:
         def _sync_scroll_layout(_evt=None):
             cw = max(1, self._main_canvas.winfo_width())
             ch = max(1, self._main_canvas.winfo_height())
+            if cw > 50:
+                wrap_targets = (
+                    ("lbl_channel_alert", max(380, cw - 64)),
+                    ("lbl_update_status", max(200, cw - 420)),
+                    ("lbl_yt_acct_status", max(200, cw - 480)),
+                    ("lbl_status", max(240, cw - 360)),
+                )
+                for attr_name, target_wrap in wrap_targets:
+                    lbl = getattr(self, attr_name, None)
+                    if lbl is not None:
+                        try:
+                            cur_wrap = int(str(lbl.cget("wraplength") or "0") or 0)
+                            if abs(cur_wrap - target_wrap) > 8:
+                                lbl.configure(wraplength=target_wrap)
+                        except Exception:
+                            pass
             req_w = max(1, main_frame.winfo_reqwidth())
             req_h = max(1, main_frame.winfo_reqheight())
             target_w = max(cw, req_w)
@@ -314,13 +332,19 @@ class ShortsCompilerApp:
 
         def _on_mousewheel(evt):
             try:
-                w_cls = evt.widget.winfo_class() if evt.widget else ""
+                if not evt.widget or evt.widget.winfo_toplevel() is not self.root:
+                    return
+                w_cls = evt.widget.winfo_class()
                 if w_cls in ("Text", "Treeview", "Listbox", "TCombobox"):
                     return
                 if main_frame.winfo_reqheight() > self._main_canvas.winfo_height() + 2:
-                    delta = int(-1 * (evt.delta / 120)) if evt.delta else 0
-                    if delta != 0:
-                        self._main_canvas.yview_scroll(delta, "units")
+                    if evt.delta:
+                        if abs(evt.delta) >= 120:
+                            delta = int(-1 * (evt.delta / 120))
+                        else:
+                            delta = -1 if evt.delta > 0 else 1
+                        if delta != 0:
+                            self._main_canvas.yview_scroll(delta, "units")
             except Exception:
                 pass
 
@@ -693,7 +717,18 @@ class ShortsCompilerApp:
         ttk.Button(action_frame, text="Bỏ chọn tất cả", command=lambda: self._set_all_selected(False)).pack(
             side=tk.LEFT, padx=(0, 14)
         )
-        ttk.Button(action_frame, text="📂 Mở thư mục output", command=self.on_open_output_dir).pack(side=tk.LEFT)
+        ttk.Button(action_frame, text="📂 Mở thư mục output", command=self.on_open_output_dir).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(action_frame, text="🧹 Dọn cache tải", command=self.on_clear_downloads_cache).pack(
+            side=tk.LEFT, padx=(0, 10)
+        )
+        self.auto_cleanup_dl_var = tk.BooleanVar(value=bool(s.get("auto_cleanup_downloads", True)))
+        ttk.Checkbutton(
+            action_frame,
+            text="🗑 Tự xóa clip nguồn khi xong",
+            variable=self.auto_cleanup_dl_var,
+        ).pack(side=tk.LEFT)
 
         self.btn_stop = ttk.Button(action_frame, text="⏹ Dừng hẳn", command=self.on_stop, state=tk.DISABLED)
         self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
@@ -716,7 +751,8 @@ class ShortsCompilerApp:
         prog_frame.pack(fill=tk.X, pady=(0, 6))
 
         self.status_var = tk.StringVar(value="Sẵn sàng. Dán link các kênh YouTube vào ô số 1 rồi bấm Tự động 1 chạm.")
-        ttk.Label(prog_frame, textvariable=self.status_var).pack(side=tk.LEFT)
+        self.lbl_status = ttk.Label(prog_frame, textvariable=self.status_var)
+        self.lbl_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.progress = ttk.Progressbar(prog_frame, mode="determinate", length=320)
         self.progress.pack(side=tk.RIGHT)
 
@@ -761,6 +797,7 @@ class ShortsCompilerApp:
             self.cookies_mode_var,
             self.cookies_file_var,
             self.dl_delay_var,
+            self.auto_cleanup_dl_var,
         ):
             _v.trace_add("write", self._schedule_autosave)
 
@@ -1243,6 +1280,9 @@ class ShortsCompilerApp:
         self.root.after(0, _apply)
 
     def on_reset_exhausted(self):
+        if self.is_running:
+            messagebox.showwarning("Đang chạy", "Hãy chờ hoặc dừng tiến trình hiện tại trước khi mở lại kênh cạn nguồn.")
+            return
         ch_count = len(load_exhausted_channels(self.base_dir))
         if ch_count == 0:
             messagebox.showinfo("Chưa có kênh cạn", "Hiện chưa có kênh nào bị đánh dấu đã lấy hết video.")
@@ -1257,6 +1297,9 @@ class ShortsCompilerApp:
             self.log(f"Đã mở lại {ch_count} kênh cạn nguồn (vẫn giữ nguyên lịch sử video đã dùng).")
 
     def on_clear_history(self):
+        if self.is_running:
+            messagebox.showwarning("Đang chạy", "Hãy chờ hoặc dừng tiến trình hiện tại trước khi xóa lịch sử.")
+            return
         vid_count = len(load_used_video_ids(self.base_dir))
         ch_count = len(load_exhausted_channels(self.base_dir))
         if vid_count == 0 and ch_count == 0:
@@ -1452,8 +1495,9 @@ class ShortsCompilerApp:
             "3. Tool sẽ tự động đồng bộ cookie và chuyển sang chế độ 'Tài khoản đã đăng nhập'.",
         )
 
+        self._set_auth_buttons_busy(True)
+
         def worker():
-            self._set_auth_buttons_busy(True)
             self.set_progress(0, "🔑 Đang mở trình duyệt sạch để đăng nhập YouTube (đóng trình duyệt sau khi đăng nhập xong)...")
             try:
                 ok, msg = yt_auth.login_youtube_interactive(self.base_dir, log=self.log)
@@ -1480,13 +1524,17 @@ class ShortsCompilerApp:
     def on_refresh_youtube_session(self):
         if self._auth_busy:
             return
+        if self.is_running:
+            messagebox.showwarning("Đang chạy", "Hãy chờ hoặc dừng tiến trình hiện tại trước khi làm mới phiên YouTube.")
+            return
         st = yt_auth.get_account_status(self.base_dir)
         if not st["has_profile"]:
             messagebox.showinfo("Chưa đăng nhập", "Bạn chưa đăng nhập tài khoản YouTube. Hãy bấm '🔑 Đăng nhập YouTube' trước.")
             return
 
+        self._set_auth_buttons_busy(True)
+
         def worker():
-            self._set_auth_buttons_busy(True)
             self.set_progress(0, "🔄 Đang làm mới phiên đăng nhập YouTube ngầm...")
             try:
                 ok, msg = yt_auth.ensure_fresh_account_cookies(self.base_dir, force=True, log=self.log)
@@ -1502,6 +1550,9 @@ class ShortsCompilerApp:
 
     def on_logout_youtube_account(self):
         if self._auth_busy:
+            return
+        if self.is_running:
+            messagebox.showwarning("Đang chạy", "Hãy chờ hoặc dừng tiến trình hiện tại trước khi đăng xuất tài khoản.")
             return
         st = yt_auth.get_account_status(self.base_dir)
         if not st["logged_in"] and not st["has_profile"]:
@@ -1565,13 +1616,15 @@ class ShortsCompilerApp:
             messagebox.showwarning("Đang chạy", "Hãy chờ hoặc dừng tiến trình đang ghép video trước khi cập nhật tool.")
             return
 
+        self._set_update_buttons_busy(True)
+        self.update_status_var.set("🔍 Đang kiểm tra bản mới trên GitHub...")
+
         def worker():
-            self._set_update_buttons_busy(True)
-            self.root.after(0, lambda: self.update_status_var.set("🔍 Đang kiểm tra bản mới trên GitHub..."))
             try:
                 info = updater.check_for_update(self.base_dir, timeout=10.0)
                 if not info.get("ok"):
                     err = info.get("error") or "Không thể kiểm tra cập nhật."
+                    self._set_update_buttons_busy(False)
                     self.root.after(0, lambda m=err: (self.update_status_var.set(f"⚠ {m}"), messagebox.showwarning("Kiểm tra cập nhật", m)))
                     return
 
@@ -1619,9 +1672,13 @@ class ShortsCompilerApp:
                                         "Cập nhật thành công!",
                                         f"{msg}\n\nKhởi động lại tool ngay để áp dụng bản v{new_v}?",
                                     ):
+                                        save_channels_list(self.base_dir, self.channels_text.get("1.0", tk.END).strip())
                                         self._save_output_dir_setting()
                                         updater.restart_application(self.base_dir)
-                                        self.on_close()
+                                        self.stop_flag = True
+                                        self.resume_event.set()
+                                        cancel_active_ffmpeg_processes()
+                                        self.root.destroy()
 
                                 self.root.after(0, _done)
                             else:
@@ -1706,9 +1763,9 @@ class ShortsCompilerApp:
 
             btn_go.configure(state=tk.DISABLED)
             pub_status_var.set("🚀 Đang đẩy bản mới lên GitHub... Vui lòng chờ.")
+            self._set_update_buttons_busy(True)
 
             def worker():
-                self._set_update_buttons_busy(True)
                 try:
                     ok, msg = updater.publish_to_github(
                         work_dir=self.base_dir,
@@ -1721,7 +1778,13 @@ class ShortsCompilerApp:
                     )
 
                     def _finish():
-                        btn_go.configure(state=tk.NORMAL)
+                        alive = False
+                        try:
+                            alive = bool(win.winfo_exists())
+                        except Exception:
+                            alive = False
+                        if alive:
+                            btn_go.configure(state=tk.NORMAL)
                         if ok:
                             clean_v = nv.lstrip("vV")
                             self._local_version = clean_v
@@ -1731,11 +1794,13 @@ class ShortsCompilerApp:
                             )
                             self.update_status_var.set(f"✅ Đã đẩy v{clean_v} lên GitHub")
                             self.lbl_update_status.configure(fg="#15803d")
-                            messagebox.showinfo("Đẩy lên GitHub thành công!", msg, parent=win)
-                            win.destroy()
+                            messagebox.showinfo("Đẩy lên GitHub thành công!", msg, parent=win if alive else self.root)
+                            if alive:
+                                win.destroy()
                         else:
-                            pub_status_var.set("⚠ Đẩy lên GitHub thất bại — xem chi tiết.")
-                            messagebox.showerror("Đẩy lên GitHub thất bại", msg, parent=win)
+                            if alive:
+                                pub_status_var.set("⚠ Đẩy lên GitHub thất bại — xem chi tiết.")
+                            messagebox.showerror("Đẩy lên GitHub thất bại", msg, parent=win if alive else self.root)
 
                     self.root.after(0, _finish)
                 finally:
@@ -1831,6 +1896,7 @@ class ShortsCompilerApp:
                 "cookies_mode": ck_mode,
                 "cookies_file": os.path.normpath(ck_file) if ck_file else "",
                 "download_delay_sec": (self.dl_delay_var.get() or "1.5").strip(),
+                "auto_cleanup_downloads": bool(self.auto_cleanup_dl_var.get()),
             },
         )
 
@@ -1848,24 +1914,20 @@ class ShortsCompilerApp:
         out_dir = resolve_safe_output_dir(raw_out_dir, self.default_output_dir)
         os.makedirs(out_dir, exist_ok=True)
         stamp = batch_stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
-        tag_part = f"_{sanitize_filename(style_tag)}" if style_tag else ""
+        tag_part = f"_{sanitize_filename(style_tag, max_len=24)}" if style_tag else ""
+        ep_part = f"_tap{batch_index:02d}" if total_batches > 1 else ""
 
         custom_fn = (ch_cfg.get("filename") or "").strip() if ch_cfg else ""
         if custom_fn:
-            base = (
-                f"{custom_fn}_{stamp}_tap{batch_index:02d}{tag_part}"
-                if total_batches > 1
-                else f"{custom_fn}_{stamp}{tag_part}"
-            )
+            safe_prefix = sanitize_filename(custom_fn, max_len=64)
         else:
             raw_name = (self.current_filename or "").strip() or "shorts_60p_tong_hop"
-            ch_part = f"_{sanitize_filename(channel_name)}" if channel_name else ""
-            base = (
-                f"{raw_name}{ch_part}_{stamp}_tap{batch_index:02d}{tag_part}"
-                if total_batches > 1
-                else f"{raw_name}{ch_part}_{stamp}{tag_part}"
-            )
-        fname = sanitize_filename(base) + ".mp4"
+            safe_raw = sanitize_filename(raw_name, max_len=36)
+            safe_ch = sanitize_filename(channel_name, max_len=36) if channel_name else ""
+            safe_prefix = f"{safe_raw}_{safe_ch}" if safe_ch else safe_raw
+
+        base = f"{safe_prefix}_{stamp}{ep_part}{tag_part}"
+        fname = sanitize_filename(base, max_len=140) + ".mp4"
         return os.path.join(out_dir, fname)
 
     # --- UI Callbacks ---
@@ -1899,12 +1961,41 @@ class ShortsCompilerApp:
             self._save_output_dir_setting()
 
     def on_open_output_dir(self):
-        folder = normalize_output_dir(self.out_dir_var.get(), self.default_output_dir)
-        os.makedirs(folder, exist_ok=True)
-        if os.name == "nt":
-            os.startfile(folder)
-        else:
-            subprocess.Popen(["xdg-open", folder])
+        folder = resolve_safe_output_dir(self.out_dir_var.get(), self.default_output_dir)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(folder)
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except OSError as exc:
+            messagebox.showerror("Không mở được thư mục", f"Không thể mở thư mục lưu video:\n{folder}\n\nChi tiết: {exc}")
+
+    def on_clear_downloads_cache(self):
+        if self.is_running:
+            messagebox.showwarning("Đang chạy", "Hãy chờ hoặc dừng tiến trình đang ghép trước khi dọn thư mục downloads/.")
+            return
+        dl_dir = os.path.join(self.base_dir, "downloads")
+        if not os.path.isdir(dl_dir):
+            messagebox.showinfo("Thư mục trống", "Hiện chưa có clip nguồn nào trong thư mục downloads/.")
+            return
+        files = [f for f in os.listdir(dl_dir) if os.path.isfile(os.path.join(dl_dir, f))]
+        if not files:
+            messagebox.showinfo("Thư mục trống", "Thư mục downloads/ hiện đang trống.")
+            return
+        total_mb = sum(os.path.getsize(os.path.join(dl_dir, f)) for f in files) / (1024 * 1024)
+        if not messagebox.askyesno(
+            "Dọn thư mục clip nguồn (downloads/)",
+            f"Xóa {len(files)} file clip nguồn đã tải (~{total_mb:.1f} MB) trong thư mục downloads/ để giải phóng ổ cứng?\n"
+            f"(Không ảnh hưởng tới các video thành phẩm đã xuất trong thư mục output!)",
+        ):
+            return
+        del_cnt, freed_b = cleanup_all_downloads_cache(self.base_dir)
+        self.log(f"🧹 Đã dọn {del_cnt} file trong downloads/ (giải phóng {freed_b / (1024 * 1024):.1f} MB).")
+        messagebox.showinfo(
+            "Đã dọn xong!",
+            f"Đã xóa {del_cnt} file clip nguồn (giải phóng {freed_b / (1024 * 1024):.1f} MB).",
+        )
 
     def on_toggle_row(self, event):
         sel = self.tree.selection()
@@ -1947,8 +2038,7 @@ class ShortsCompilerApp:
 
     def on_close(self):
         raw_text = self.channels_text.get("1.0", tk.END).strip()
-        if raw_text:
-            save_channels_list(self.base_dir, raw_text)
+        save_channels_list(self.base_dir, raw_text)
         self._save_output_dir_setting()
         self.stop_flag = True
         self.resume_event.set()
@@ -1957,6 +2047,9 @@ class ShortsCompilerApp:
 
     def on_scan_channels(self):
         if self.is_running:
+            return
+        if self._auth_busy or self._update_busy:
+            messagebox.showwarning("Đang bận", "Vui lòng chờ quá trình đăng nhập YouTube hoặc cập nhật tool hoàn tất trước.")
             return
         channels = self._get_channel_inputs()
         if not channels:
@@ -1972,8 +2065,9 @@ class ShortsCompilerApp:
         per_ch_min_views = self._get_per_channel_min_views()
         download_cfg = self._get_download_config()
 
+        self.set_running(True)
+
         def worker():
-            self.set_running(True)
             scan_summary = {}
 
             def _capture_summary(s: dict):
@@ -2058,6 +2152,7 @@ class ShortsCompilerApp:
         split_by_channel: bool = True,
         download_cfg: DownloadConfig = None,
         merge_style: str = "default",
+        auto_cleanup_downloads: bool = False,
     ) -> List[str]:
         batch_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self._rate_limit_notified = False
@@ -2095,6 +2190,7 @@ class ShortsCompilerApp:
                 use_gpu=use_gpu,
                 download_cfg=download_cfg,
                 merge_style=norm_style,
+                auto_cleanup_downloads=auto_cleanup_downloads,
                 log=self.log,
                 progress=self.set_progress,
                 stop_check=lambda: self.stop_flag,
@@ -2111,18 +2207,18 @@ class ShortsCompilerApp:
         styles_to_run = expand_merge_styles(norm_style)
         multi_style = len(styles_to_run) > 1
         total_outputs = num_videos * len(styles_to_run)
+        remaining_pool: List[ShortVideo] = [v for v in self.videos if v.selected]
 
         for b_idx in range(1, num_videos + 1):
             self.wait_if_paused()
             if self.stop_flag:
                 break
 
-            remaining = [v for v in self.videos if v.selected]
-            if not remaining:
+            if not remaining_pool:
                 self.log(f"[!] Hết nguồn clip mới ở video {b_idx}/{num_videos}. Dừng đợt xuất.")
                 break
 
-            batch_pool = list(self.videos)
+            batch_pool = list(remaining_pool)
             batch_used_map: Dict[str, ShortVideo] = {}
             batch_created: List[str] = []
 
@@ -2163,6 +2259,7 @@ class ShortsCompilerApp:
                     normalize_audio=loudnorm,
                     intermission=intermission,
                     transform=transform,
+                    auto_cleanup_downloads=auto_cleanup_downloads and (not multi_style),
                     mark_history=not multi_style,
                     skip_used=skip_used,
                     max_workers=max_workers,
@@ -2195,10 +2292,13 @@ class ShortsCompilerApp:
                         self._refresh_history_label()
                     if total_outputs > 1:
                         self.log(f"==> XONG VIDEO {out_idx}/{total_outputs}: {res}")
-                elif not multi_style:
+                elif not multi_style or (st_idx == 0 and not batch_created):
                     break
 
             if batch_created:
+                if batch_used_map:
+                    used_ids_ep = set(batch_used_map.keys())
+                    remaining_pool = [v for v in remaining_pool if v.video_id not in used_ids_ep]
                 if multi_style:
                     used_list = list(batch_used_map.values())
                     if used_list:
@@ -2207,6 +2307,15 @@ class ShortsCompilerApp:
                             f"Đã lưu {len(used_list)} video dùng chung cho {len(batch_created)} kiểu ghép "
                             f"vào lịch sử chống trùng (tổng: {total_hist} video)."
                         )
+                        if auto_cleanup_downloads:
+                            del_cnt, freed_b = cleanup_downloaded_videos(
+                                self.base_dir, [v.video_id for v in used_list]
+                            )
+                            if del_cnt > 0:
+                                self.log(
+                                    f"🧹 Đã tự xóa {del_cnt} clip nguồn sau khi xong {len(batch_created)} kiểu ghép "
+                                    f"(giải phóng {freed_b / (1024 * 1024):.1f} MB)."
+                                )
                     self._prune_used_from_current_list(skip_used=skip_used)
                     self._refresh_history_label()
             else:
@@ -2239,6 +2348,9 @@ class ShortsCompilerApp:
     def on_build_selected(self):
         if self.is_running:
             return
+        if self._auth_busy or self._update_busy:
+            messagebox.showwarning("Đang bận", "Vui lòng chờ quá trình đăng nhập YouTube hoặc cập nhật tool hoàn tất trước.")
+            return
         selected = [v for v in self.videos if v.selected]
         if not selected:
             messagebox.showwarning("Chưa có nguồn", "Hãy bấm 'Quét kênh trước' hoặc 'Tự động 1 chạm'.")
@@ -2255,12 +2367,14 @@ class ShortsCompilerApp:
         use_gpu = self.use_gpu_var.get()
         split_by_channel = self.split_by_channel_var.get()
         merge_style = self.merge_style_map.get(self.merge_style_var.get(), "default")
+        auto_cleanup_downloads = self.auto_cleanup_dl_var.get()
         download_cfg = self._get_download_config()
         intermission = self._get_intermission_config()
         transform = self._get_transform_config()
 
+        self.set_running(True)
+
         def worker():
-            self.set_running(True)
             try:
                 expected_total = self._calc_expected_total_outputs(
                     self.videos, num_videos, split_by_channel, merge_style
@@ -2279,6 +2393,7 @@ class ShortsCompilerApp:
                     split_by_channel=split_by_channel,
                     download_cfg=download_cfg,
                     merge_style=merge_style,
+                    auto_cleanup_downloads=auto_cleanup_downloads,
                 )
                 if created:
                     summary = "\n".join(created)
@@ -2310,6 +2425,9 @@ class ShortsCompilerApp:
     def on_auto_all(self):
         if self.is_running:
             return
+        if self._auth_busy or self._update_busy:
+            messagebox.showwarning("Đang bận", "Vui lòng chờ quá trình đăng nhập YouTube hoặc cập nhật tool hoàn tất trước.")
+            return
         channels = self._get_channel_inputs()
         if not channels:
             messagebox.showwarning("Chưa nhập kênh", "Vui lòng dán ít nhất 1 link kênh YouTube hoặc @handle vào ô số 1.")
@@ -2329,13 +2447,15 @@ class ShortsCompilerApp:
         use_gpu = self.use_gpu_var.get()
         split_by_channel = self.split_by_channel_var.get()
         merge_style = self.merge_style_map.get(self.merge_style_var.get(), "default")
+        auto_cleanup_downloads = self.auto_cleanup_dl_var.get()
         per_ch_min_views = self._get_per_channel_min_views()
         download_cfg = self._get_download_config()
         intermission = self._get_intermission_config()
         transform = self._get_transform_config()
 
+        self.set_running(True)
+
         def worker():
-            self.set_running(True)
             try:
                 found = scan_channels_shorts(
                     channel_inputs=channels,
@@ -2387,6 +2507,7 @@ class ShortsCompilerApp:
                     split_by_channel=split_by_channel,
                     download_cfg=download_cfg,
                     merge_style=merge_style,
+                    auto_cleanup_downloads=auto_cleanup_downloads,
                 )
                 if created:
                     summary = "\n".join(created)

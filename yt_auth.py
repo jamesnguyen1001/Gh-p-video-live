@@ -185,8 +185,12 @@ def get_account_status(work_dir: str, max_age_sec: float = 1800.0) -> Dict[str, 
     }
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, prebuf: Optional[bytearray] = None) -> bytes:
     buf = bytearray()
+    if prebuf:
+        take = min(n, len(prebuf))
+        buf.extend(prebuf[:take])
+        del prebuf[:take]
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
         if not chunk:
@@ -212,21 +216,21 @@ def _ws_send_text(sock: socket.socket, text: str) -> None:
     sock.sendall(bytes(header) + mask + masked)
 
 
-def _ws_recv_message(sock: socket.socket) -> str:
+def _ws_recv_message(sock: socket.socket, prebuf: Optional[bytearray] = None) -> str:
     fragments: List[bytes] = []
     while True:
-        hdr = _recv_exact(sock, 2)
+        hdr = _recv_exact(sock, 2, prebuf)
         b0, b1 = hdr[0], hdr[1]
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
         length = b1 & 0x7F
         if length == 126:
-            length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+            length = struct.unpack("!H", _recv_exact(sock, 2, prebuf))[0]
         elif length == 127:
-            length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
-        mask_key = _recv_exact(sock, 4) if masked else b""
-        payload = _recv_exact(sock, length) if length > 0 else b""
+            length = struct.unpack("!Q", _recv_exact(sock, 8, prebuf))[0]
+        mask_key = _recv_exact(sock, 4, prebuf) if masked else b""
+        payload = _recv_exact(sock, length, prebuf) if length > 0 else b""
         if masked:
             payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
 
@@ -280,22 +284,33 @@ def _cdp_get_all_cookies(ws_url: str, timeout: float = 12.0) -> List[Dict[str, A
             if not chunk:
                 raise ConnectionError("Không nhận được phản hồi nâng cấp WebSocket từ trình duyệt.")
             raw_hdr.extend(chunk)
-        header_text = bytes(raw_hdr).split(b"\r\n\r\n", 1)[0].decode("latin1")
+        hdr_part, rest_part = bytes(raw_hdr).split(b"\r\n\r\n", 1)
+        prebuf = bytearray(rest_part)
+        header_text = hdr_part.decode("latin1")
         if "101" not in header_text.splitlines()[0] or expected_accept not in header_text:
             raise ConnectionError("Bắt tay WebSocket CDP không hợp lệ.")
 
+        found_cookies: List[Dict[str, Any]] = []
         for req_id, method in ((1, "Storage.getCookies"), (2, "Network.getAllCookies")):
             _ws_send_text(sock, json.dumps({"id": req_id, "method": method, "params": {}}))
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                msg_text = _ws_recv_message(sock)
+                msg_text = _ws_recv_message(sock, prebuf)
                 data = json.loads(msg_text)
                 if data.get("id") == req_id:
                     cookies = (data.get("result") or {}).get("cookies")
                     if isinstance(cookies, list) and cookies:
-                        return cookies
+                        found_cookies = cookies
                     break
-        return []
+            if found_cookies:
+                break
+
+        # Gửi Browser.close nhẹ nhàng để Chrome flush sạch cookie/WAL trước khi đóng
+        try:
+            _ws_send_text(sock, json.dumps({"id": 99, "method": "Browser.close", "params": {}}))
+        except Exception:
+            pass
+        return found_cookies
     finally:
         try:
             sock.close()
@@ -375,13 +390,23 @@ def sync_cookies_from_profile(
             return False, "Không đọc được cookie nào từ trình duyệt."
 
         ck_path = get_account_cookies_path(work_dir)
+        has_auth = has_youtube_auth_cookies(cookies)
+        _, had_valid_auth = _read_netscape_cookies_summary(ck_path)
+
+        # Không ghi đè làm mất file cookie đăng nhập hợp lệ cũ nếu lần đồng bộ tạm thời chỉ trả cookie khách
+        if (not has_auth) and had_valid_auth:
+            return (
+                False,
+                "Phiên đồng bộ lần này không thấy cookie đăng nhập (đã giữ nguyên file cookie cũ). Hãy mở '🔑 Đăng nhập YouTube' để kiểm tra lại.",
+            )
+
         netscape_text = cookies_to_netscape(cookies)
         tmp_path = f"{ck_path}.{threading.get_ident()}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(netscape_text)
         os.replace(tmp_path, ck_path)
 
-        if has_youtube_auth_cookies(cookies):
+        if has_auth:
             yt_cnt = sum(1 for c in cookies if _is_relevant_cookie_domain(str(c.get("domain") or "")))
             return True, f"Đã đồng bộ phiên đăng nhập YouTube thành công ({yt_cnt} cookies)."
         return (

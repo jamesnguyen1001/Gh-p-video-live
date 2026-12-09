@@ -30,16 +30,24 @@ function Refresh-EnvPath {
     $env:Path = ($combined -join ";")
 }
 
+function Invoke-NativeQuiet([string]$Exe, [string[]]$ArgsList) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgsList 2>$null | Out-Null
+        return $LASTEXITCODE
+    } catch {
+        return 1
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Test-ValidPython([string]$exePath) {
-    if (-not $exePath -or -not (Test-Path $exePath)) { return $false }
+    if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) { return $false }
     # Bo qua Microsoft Store stub gia
     if ($exePath -match "WindowsApps\\python") { return $false }
-    try {
-        & $exePath -c "import sys, venv, tkinter; assert sys.version_info >= (3, 9)" 2>$null
-        return ($LASTEXITCODE -eq 0)
-    } catch {
-        return $false
-    }
+    return ((Invoke-NativeQuiet $exePath @("-c", "import sys, venv, tkinter; assert sys.version_info >= (3, 9)")) -eq 0)
 }
 
 function Find-SystemPython {
@@ -235,34 +243,28 @@ try {
 
     # --- BUOC 2: TAO .VENV & CAI THU VIEN ---
     $needVenv = $false
-    if (-not (Test-Path $VenvPython)) {
+    if (-not (Test-Path -LiteralPath $VenvPython)) {
         $needVenv = $true
     } else {
-        try {
-            & $VenvPython -c "import sys, tkinter" 2>$null
-            if ($LASTEXITCODE -ne 0) { $needVenv = $true }
-        } catch {
+        if ((Invoke-NativeQuiet $VenvPython @("-c", "import sys, tkinter")) -ne 0) {
             $needVenv = $true
         }
     }
 
     if ($needVenv) {
         Write-Step "[2/4] Dang khoi tao moi truong ao (.venv)..."
-        if (Test-Path $VenvDir) {
-            Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $VenvDir) {
+            Remove-Item -LiteralPath $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
         }
         & $sysPy -m venv $VenvDir
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPython)) {
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPython)) {
             throw "Tao moi truong ao .venv that bai."
         }
     }
 
     $needDeps = $ForceUpdate.IsPresent
     if (-not $needDeps) {
-        try {
-            & $VenvPython -c "import yt_dlp" 2>$null
-            if ($LASTEXITCODE -ne 0) { $needDeps = $true }
-        } catch {
+        if ((Invoke-NativeQuiet $VenvPython @("-c", "import yt_dlp")) -ne 0) {
             $needDeps = $true
         }
     }

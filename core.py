@@ -19,14 +19,14 @@ import yt_auth
 
 _VIEWS_NUMBER_RE = re.compile(
     r"(?P<num>\d+(?:[.,]\d+)*)\s*"
-    r"(?P<unit>billion|million|thousand|tr|nghìn|ngàn|tỷ|tỉ|k|m|b|n|t)?\s*"
+    r"(?P<unit>billion|million|thousand|triệu|trieu|tr|nghìn|ngàn|tỷ|tỉ|k|m|b|n|t)?\s*"
     r"(?:views?|lượt\s*xem)\b",
     re.IGNORECASE,
 )
 
 
 def parse_views_text(raw: Any) -> Optional[int]:
-    """Chuyển chuỗi lượt xem YouTube (Anh & Việt: '73K views', '2.9M views', '73 thousand views', '2,9 Tr lượt xem'...) thành int."""
+    """Chuyển chuỗi lượt xem YouTube (Anh & Việt: '73K views', '2.9M views', '2,9 triệu lượt xem'...) thành int."""
     if raw is None:
         return None
     s = str(raw).strip()
@@ -36,9 +36,11 @@ def parse_views_text(raw: Any) -> Optional[int]:
     if "no views" in low or "không có lượt xem" in low:
         return 0
 
-    m = _VIEWS_NUMBER_RE.search(s)
-    if not m:
+    matches = list(_VIEWS_NUMBER_RE.finditer(s))
+    if not matches:
         return None
+    # Lấy khớp cuối cùng để tránh nhầm số trong tiêu đề video kiểu "500 views challenge, 2.3M views - play Short"
+    m = matches[-1]
     num_str = m.group("num")
     unit = (m.group("unit") or "").strip().lower()
 
@@ -51,6 +53,8 @@ def parse_views_text(raw: Any) -> Optional[int]:
         "ngàn": 1_000,
         "m": 1_000_000,
         "tr": 1_000_000,
+        "triệu": 1_000_000,
+        "trieu": 1_000_000,
         "million": 1_000_000,
         "b": 1_000_000_000,
         "t": 1_000_000_000,
@@ -1019,6 +1023,48 @@ def clear_used_video_history(work_dir: str) -> None:
             except Exception:
                 pass
 
+
+def cleanup_downloaded_videos(work_dir: str, video_ids: Any) -> Tuple[int, int]:
+    """Xóa các file clip nguồn trong downloads/ ứng với danh sách video_ids để giải phóng ổ cứng (an toàn đa luồng)."""
+    dl_dir = os.path.join(work_dir, "downloads")
+    if not os.path.isdir(dl_dir) or not video_ids:
+        return 0, 0
+    unique_ids = {str(vid).strip() for vid in video_ids if str(vid).strip()}
+    deleted = 0
+    freed = 0
+    for vid in unique_ids:
+        for f in Path(dl_dir).glob(f"{vid}.*"):
+            if not f.is_file():
+                continue
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                deleted += 1
+                freed += sz
+            except OSError:
+                pass
+    return deleted, freed
+
+
+def cleanup_all_downloads_cache(work_dir: str) -> Tuple[int, int]:
+    """Xóa toàn bộ các clip nguồn tạm đã tải trong thư mục downloads/."""
+    dl_dir = os.path.join(work_dir, "downloads")
+    if not os.path.isdir(dl_dir):
+        return 0, 0
+    deleted = 0
+    freed = 0
+    for f in Path(dl_dir).iterdir():
+        if not f.is_file():
+            continue
+        try:
+            sz = f.stat().st_size
+            f.unlink()
+            deleted += 1
+            freed += sz
+        except OSError:
+            pass
+    return deleted, freed
+
 # Các hậu tố tự động mở rộng khi người dùng nhập chủ đề (VD: "roblox")
 QUERY_SUFFIXES = [
     "shorts",
@@ -1308,9 +1354,21 @@ def check_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
 
-def sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/*?:"<>|]', "_", name).strip()
-    return cleaned[:100] if cleaned else "shorts_compilation"
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+
+def sanitize_filename(name: str, max_len: int = 100) -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", str(name or "")).strip().rstrip(". ")
+    cleaned = cleaned[:max_len].rstrip(". ")
+    if not cleaned:
+        return "shorts_compilation"
+    if cleaned.upper() in _WIN_RESERVED_NAMES:
+        return f"_{cleaned}"
+    return cleaned
 
 
 def format_mmss(seconds: float) -> str:
@@ -1676,8 +1734,9 @@ def _download_short_with_status(
             err_str = str(e)
             is_rl = is_youtube_rate_limit_error(err_str)
             if is_rl and is_account_mode and not (stop_check and stop_check()):
-                refreshed, _ref_msg = yt_auth.ensure_fresh_account_cookies(acct_dir, force=True, log=_log)
-                if refreshed:
+                refreshed, ref_msg = yt_auth.ensure_fresh_account_cookies(acct_dir, force=True, log=_log)
+                # Chỉ thử tải lại nếu thực sự vừa đồng bộ cookie mới (tránh lặp 2x request khi đang trong cooldown)
+                if refreshed and "vừa mới làm mới" not in (ref_msg or "").lower():
                     apply_cookie_opts(ydl_opts, download_cfg)
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1969,12 +2028,12 @@ def encode_clip_segment(
     speed = variant.speed if (variant and variant.speed > 0) else 1.0
     src_read_sec = duration_sec * speed
 
-    def _build_cmd(with_cuda_decode: bool) -> List[str]:
+    def _build_cmd(with_cuda_decode: bool, force_cpu_encode: bool = False) -> List[str]:
         cmd = ["ffmpeg", "-y"]
         if full_overlay:
             # Che kín 100% hình ảnh -> bỏ giải mã luồng video gốc [0:v], chỉ đọc tiếng [0:a] nhanh gấp 3-4x
             cmd += ["-vn"]
-        elif with_cuda_decode:
+        elif with_cuda_decode and not force_cpu_encode:
             cmd += ["-hwaccel", "cuda"]
         if start_sec > 0.01:
             cmd += ["-ss", f"{start_sec:.3f}"]
@@ -1995,28 +2054,20 @@ def encode_clip_segment(
 
         if use_overlay:
             if full_overlay:
-                ov_fades: List[str] = []
-                if variant and duration_sec > 0.2:
-                    if apply_fade_in and variant.fade_in_sec > 0.01:
-                        fi = min(variant.fade_in_sec, duration_sec * 0.45)
-                        ov_fades.append(f"fade=t=in:st=0:d={fi:.3f}")
-                    if apply_fade_out and variant.fade_out_sec > 0.01:
-                        fo = min(variant.fade_out_sec, duration_sec * 0.45)
-                        ov_fades.append(f"fade=t=out:st={max(0.0, duration_sec - fo):.3f}:d={fo:.3f}")
-                ov_fade_str = ("," + ",".join(ov_fades)) if ov_fades else ""
+                # Tuyệt đối KHÔNG áp fade đen lên lớp phủ ảnh 100% để ảnh hiển thị liền mạch trọn vẹn đủ số giây (VD 15.00s)
                 if layout in ("16:9_blur", "16:9_black"):
                     w, h = 1920, 1080
                     vfilter = (
                         f"[{overlay_input_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,"
                         f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#404040,"
-                        f"fps={fps}{ov_fade_str},format=yuv420p,setsar=1[vout]"
+                        f"fps={fps},format=yuv420p,setsar=1[vout]"
                     )
                 else:
                     w, h = 1080, 1920
                     vfilter = (
                         f"[{overlay_input_idx}:v]scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,"
                         f"crop={w}:{h},"
-                        f"fps={fps}{ov_fade_str},format=yuv420p,setsar=1[vout]"
+                        f"fps={fps},format=yuv420p,setsar=1[vout]"
                     )
             else:
                 vbase = _build_video_filter(
@@ -2025,8 +2076,8 @@ def encode_clip_segment(
                     out_label="vbase",
                     variant=variant,
                     seg_duration_sec=duration_sec,
-                    apply_fade_in=apply_fade_in,
-                    apply_fade_out=apply_fade_out,
+                    apply_fade_in=False,
+                    apply_fade_out=False,
                 )
                 ov_filter = _build_overlay_image_filter(layout, overlay_opacity, input_idx=overlay_input_idx)
                 vfilter = f"{vbase};{ov_filter};[vbase][ov]overlay=0:0:shortest=1,fps={fps},format=yuv420p,setsar=1[vout]"
@@ -2048,6 +2099,10 @@ def encode_clip_segment(
                 a_parts.append(atempo_str)
             if normalize_audio:
                 a_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+            # Đảm bảo độ dài audio khớp chính xác duration_sec (chống lệch hình-tiếng cộng dồn khi concat copy)
+            a_parts.append(f"apad=whole_dur={duration_sec:.3f}")
+            a_parts.append(f"atrim=0:{duration_sec:.3f}")
+            a_parts.append("asetpts=PTS-STARTPTS")
             if variant and duration_sec > 0.2:
                 if apply_fade_in and variant.audio_fade_in_sec > 0.01:
                     afi = min(variant.audio_fade_in_sec, duration_sec * 0.45)
@@ -2068,7 +2123,7 @@ def encode_clip_segment(
                 "-map", f"{null_audio_idx}:a",
             ]
 
-        if use_gpu:
+        if use_gpu and not force_cpu_encode:
             vcodec_args = [
                 "-c:v", "h264_nvenc",
                 "-preset", "p1",
@@ -2118,6 +2173,11 @@ def encode_clip_segment(
             rc, stderr_txt = _run_ffmpeg_cancellable(_build_cmd(False), stop_check=stop_check)
             if stop_check and stop_check():
                 return False
+        if rc != 0 and use_gpu:
+            # Nếu GPU NVENC vượt giới hạn phiên song song (GeForce 3-5 session) -> tự fallback CPU libx264 thay vì bỏ mất đoạn
+            rc, stderr_txt = _run_ffmpeg_cancellable(_build_cmd(False, force_cpu_encode=True), stop_check=stop_check)
+            if stop_check and stop_check():
+                return False
         if rc != 0:
             err_tail = stderr_txt.strip().splitlines()[-4:]
             _log(f"  [!] Lỗi FFmpeg ({os.path.basename(input_path)}): {' | '.join(err_tail)}")
@@ -2132,6 +2192,7 @@ def merge_clips(
     segment_paths: List[str],
     output_video_path: str,
     temp_dir: str,
+    stop_check: Optional[Callable[[], bool]] = None,
     log: Optional[LogCallback] = None,
 ) -> bool:
     """Ghép toàn bộ danh sách phân đoạn (video + ảnh chèn) thành 1 file MP4 duy nhất bằng concat copy."""
@@ -2183,15 +2244,26 @@ def merge_clips(
 
     _log(f"Đang ghép {len(segment_paths)} phân đoạn & xóa sạch toàn bộ metadata...")
     try:
-        rc, stderr_txt = _run_ffmpeg_cancellable(cmd)
-        if rc != 0:
-            err_tail = stderr_txt.strip().splitlines()[-5:]
-            _log(f"[!] Lỗi FFmpeg khi ghép: {' | '.join(err_tail)}")
+        rc, stderr_txt = _run_ffmpeg_cancellable(cmd, stop_check=stop_check)
+        if rc != 0 or (stop_check and stop_check()):
+            if os.path.exists(output_video_path):
+                try:
+                    os.remove(output_video_path)
+                except OSError:
+                    pass
+            if not (stop_check and stop_check()):
+                err_tail = stderr_txt.strip().splitlines()[-5:]
+                _log(f"[!] Lỗi FFmpeg khi ghép: {' | '.join(err_tail)}")
             return False
         final_dur = get_media_duration(output_video_path)
         _log(f"HOÀN TẤT! Video dài {format_mmss(final_dur)} đã lưu tại: {output_video_path}")
         return True
     except Exception as e:
+        if os.path.exists(output_video_path):
+            try:
+                os.remove(output_video_path)
+            except OSError:
+                pass
         _log(f"[!] Lỗi khi ghép video: {e}")
         return False
 
@@ -2207,6 +2279,7 @@ def build_timed_compilation(
     intermission: Optional[IntermissionConfig] = None,
     transform: Optional[VideoTransformConfig] = None,
     cleanup_temp: bool = True,
+    auto_cleanup_downloads: bool = False,
     mark_history: bool = True,
     skip_used: bool = True,
     max_workers: int = 4,
@@ -2332,7 +2405,14 @@ def build_timed_compilation(
     # --- STREAMING PIPELINE: VỪA TẢI ĐIỀU TIẾT VỪA ENCODE SONG SONG (0% -> 92%) ---
     timeline_pos = 0.0
     in_overlay = False
-    phase_remaining = intermission.phase1_interval_sec if use_img else float("inf")
+    if use_img:
+        phase_remaining = (
+            intermission.phase1_interval_sec
+            if intermission.phase1_end_sec > 0.0
+            else intermission.phase2_interval_sec
+        )
+    else:
+        phase_remaining = float("inf")
     tasks: List[SegmentTask] = []
     seg_counter = 0
     clips_used = 0
@@ -2421,7 +2501,7 @@ def build_timed_compilation(
             if _effective_stop():
                 stopped = True
                 break
-            if timeline_pos >= target_duration_sec - 0.1:
+            if timeline_pos >= target_duration_sec - 0.15:
                 break
 
             dl_path, is_rl, err_msg = _download_short_with_status(
@@ -2639,8 +2719,18 @@ def build_timed_compilation(
         except Exception:
             pass
 
+    failed_segs = len(tasks) - len(segment_paths)
+    if failed_segs > 0:
+        _log(f"[CẢNH BÁO] Có {failed_segs}/{len(tasks)} phân đoạn lỗi encode đã bị bỏ qua.")
+
     _prog(93.0, f"Đang ghép {len(segment_paths)} phân đoạn thành file MP4 hoàn chỉnh...")
-    merged = merge_clips(segment_paths, final_output_path, temp_dir=temp_dir, log=_log)
+    merged = merge_clips(
+        segment_paths,
+        final_output_path,
+        temp_dir=temp_dir,
+        stop_check=stop_check,
+        log=_log,
+    )
     _cleanup_temp_dir()
 
     if merged:
@@ -2649,6 +2739,10 @@ def build_timed_compilation(
         if mark_history:
             total_hist = mark_videos_as_used(work_dir, used_videos_in_build, final_output_path)
             _log(f"Đã lưu {len(used_videos_in_build)} video vừa ghép vào lịch sử chống trùng (tổng: {total_hist} video).")
+        if auto_cleanup_downloads and used_videos_in_build:
+            del_cnt, freed_b = cleanup_downloaded_videos(work_dir, [v.video_id for v in used_videos_in_build])
+            if del_cnt > 0:
+                _log(f"🧹 Đã tự xóa {del_cnt} clip nguồn đã ghép (giải phóng {freed_b / (1024 * 1024):.1f} MB).")
         if timeline_pos < target_duration_sec - 30.0:
             _log(
                 f"[CẢNH BÁO] KHÔNG ĐỦ VIDEO cho đủ {format_mmss(target_duration_sec)} — "
@@ -2700,6 +2794,7 @@ def build_per_channel_compilations(
     intermission: Optional[IntermissionConfig] = None,
     transform: Optional[VideoTransformConfig] = None,
     cleanup_temp: bool = True,
+    auto_cleanup_downloads: bool = False,
     mark_history: bool = True,
     skip_used: bool = True,
     max_workers: int = 4,
@@ -2903,11 +2998,8 @@ def build_per_channel_compilations(
                     _update_overall_progress()
 
                 used_in_style: List[ShortVideo] = []
-                used_ids_in_style: Set[str] = set()
 
                 def _on_used(v: ShortVideo):
-                    used_ids_in_style.add(v.video_id)
-                    ep_used_map[v.video_id] = v
                     if (not multi_style) and on_clip_used:
                         on_clip_used(v)
 
@@ -2922,6 +3014,7 @@ def build_per_channel_compilations(
                     intermission=intermission,
                     transform=transform,
                     cleanup_temp=cleanup_temp,
+                    auto_cleanup_downloads=auto_cleanup_downloads and (not multi_style),
                     mark_history=mark_history and (not multi_style),
                     skip_used=skip_used,
                     max_workers=total_budget,
@@ -2954,7 +3047,7 @@ def build_per_channel_compilations(
                             on_video_created(ch_name, res)
                         except Exception:
                             pass
-                elif not multi_style:
+                elif (not multi_style) or (st_idx == 0 and not ep_created_paths):
                     break
 
             if ep_created_paths:
@@ -2966,6 +3059,13 @@ def build_per_channel_compilations(
                             f"Đã lưu {len(used_list)} video dùng chung cho {len(ep_created_paths)} kiểu ghép "
                             f"vào lịch sử chống trùng (tổng: {total_hist} video)."
                         )
+                    if auto_cleanup_downloads and used_list:
+                        del_cnt, freed_b = cleanup_downloaded_videos(work_dir, [v.video_id for v in used_list])
+                        if del_cnt > 0:
+                            ch_log(
+                                f"🧹 Đã tự xóa {del_cnt} clip nguồn sau khi xong {len(ep_created_paths)} kiểu ghép "
+                                f"(giải phóng {freed_b / (1024 * 1024):.1f} MB)."
+                            )
                     if on_clip_used:
                         for uv in used_list:
                             try:
